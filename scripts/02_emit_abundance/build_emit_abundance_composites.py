@@ -22,8 +22,8 @@ import sys
 import numpy as np
 import pandas as pd
 import xarray as xr
+import rioxarray
 import rasterio
-
 
 # ============================================================
 # USER SETTINGS
