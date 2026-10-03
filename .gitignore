@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Operating-system files
+.DS_Store
+Thumbs.db
+
+# EMIT / remote-sensing source data
+*.nc
+*.h5
+*.hdf
+*.hdf5
+
+# Large raster products
+*.tif
+*.tiff
+*.img
+*.crf
+
+# Raster auxiliary files
+*.aux.xml
+*.ovr
+
+# Temporary processing files
+tmp/
+temp/
+scratch/
+
+# Logs
+*.log
+
+# Local path/configuration files
+.env
