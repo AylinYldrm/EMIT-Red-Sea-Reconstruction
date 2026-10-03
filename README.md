@@ -59,6 +59,14 @@ Regional geological maps and structural datasets were obtained from the publishe
 
 Large source datasets and regional raster products are not redistributed through this repository.
 
+## Interactive Reconstruction Web Map
+
+The reconstructed raster mosaics and geological datasets can be explored through the interactive web map developed for this study:
+
+https://www.esrs.wmich.edu/webmap/Pre-RedSeaReconstruction/
+
+The web map provides a visual interface for examining the reconstructed datasets used in the Red Sea analysis.
+
 ## Citation
 
 If you use code or workflows from this repository, please cite the associated manuscript and the archived software release.
