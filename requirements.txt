@@ -1,0 +1,14 @@
+numpy
+pandas
+xarray
+rioxarray
+rasterio
+geopandas
+shapely
+scipy
+netCDF4
+h5netcdf
+h5py
+pyproj
+matplotlib
+joblib
