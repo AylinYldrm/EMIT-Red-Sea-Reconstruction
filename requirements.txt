@@ -1,3 +1,4 @@
+earthaccess
 numpy
 pandas
 xarray
