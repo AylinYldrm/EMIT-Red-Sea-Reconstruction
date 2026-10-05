@@ -1,6 +1,8 @@
-## Study-Area Inputs
+# Study Area
 
-The scene-selection workflow uses the Nubian and Arabian study-area masks
-included in:
+This folder contains the Nubian and Arabian study-area boundary files
+used for EMIT scene selection.
 
-`data/study_area/`
+Files:
+- `nubia.shp`
+- `arabia.shp`
