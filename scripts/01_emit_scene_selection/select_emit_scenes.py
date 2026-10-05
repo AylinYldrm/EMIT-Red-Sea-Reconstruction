@@ -1,203 +1,185 @@
 """
-Select a practical subset of EMIT acquisitions for the regional study area.
+Select and optionally download EMIT Level-2B mineral scenes
+for the regional Red Sea study area.
 
 Workflow
 --------
-1. Query candidate EMIT scenes intersecting the study area.
-2. Exclude scenes with more than 30% cloud cover.
-3. Divide the study area into a regular geographic decision grid.
-4. Determine which candidate scenes sufficiently cover each grid cell.
-5. Within each grid cell, prefer:
+1. Read the Arabian and Nubian study-area polygons.
+2. Search NASA Earthdata for EMIT Level-2B Mineral Identification scenes.
+3. Exclude scenes with more than 30% cloud cover.
+4. Build a 0.10-degree decision grid over the study area.
+5. Require candidate scenes to cover at least 50% of a grid cell.
+6. For each grid cell, prefer:
        1. lower cloud cover
        2. greater spatial coverage
        3. lower solar zenith angle
-6. Collect the unique scenes selected across all grid cells.
+7. Collect the unique selected scenes.
+8. Save the selection tables and optionally download the selected products.
 
-This is a scene-level preselection step only.
-
-Selected scenes may still overlap spatially. Those overlaps are resolved
-later during construction of the final regional mosaic using a separate
-pixel-level fit- and uncertainty-based quality metric.
+This is a scene-level preselection step only. Selected scenes may still
+overlap spatially. Those overlaps are resolved later during construction
+of the final mosaic using a separate pixel-level quality metric.
 """
 
 from pathlib import Path
 
 import earthaccess
 import geopandas as gpd
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from shapely.geometry import box
+from shapely.geometry import box, Polygon
 
 
 # ============================================================
 # USER SETTINGS
 # ============================================================
 
-NUBIA_FILE = Path("path/to/nubia.shp")
-ARABIA_FILE = Path("path/to/arabia.shp")
+NUBIA_FILE = Path("data/study_area/nubia.shp")
+ARABIA_FILE = Path("data/study_area/arabia.shp")
 
 OUTPUT_DIR = Path("results/emit_scene_selection")
+
+GRID_SIZE_DEGREES = 0.10
+
+MAX_CLOUD_COVER = 30.0
+
+MIN_GRID_COVERAGE = 0.50
 
 SEARCH_START = "2022-01-01"
 SEARCH_END = "2026-12-31"
 
-MAX_CLOUD_COVER = 30.0
-
-# Geographic decision grid used for regional scene preselection.
-GRID_SIZE_DEGREES = 0.10
-
-# Minimum fraction of an individual grid cell that must be
-# covered by a candidate scene.
-MIN_GRID_COVERAGE = 0.50
+# Set to True when you want to download the selected scenes.
+DOWNLOAD_SELECTED = False
 
 
 # ============================================================
 # HELPER FUNCTIONS
 # ============================================================
 
-def make_decision_grid(study_geometry, cell_size):
-    """
-    Build a regular geographic grid over the study-area extent.
-    """
+def get_cloud(umm):
+    """Return scene-level cloud cover from UMM metadata."""
 
-    minx, miny, maxx, maxy = study_geometry.bounds
+    if "CloudCover" in umm:
+        return float(umm["CloudCover"])
 
-    cells = []
-    cell_id = 1
+    return np.nan
 
-    y = miny
 
-    while y < maxy:
+def get_solar_zenith(umm):
+    """Return scene-level solar zenith angle from UMM metadata."""
 
-        x = minx
+    for attribute in umm.get("AdditionalAttributes", []):
 
-        while x < maxx:
+        name = (
+            attribute
+            .get("Name", "")
+            .lower()
+            .replace("_", " ")
+        )
 
-            cell = box(
-                x,
-                y,
-                min(
-                    x + cell_size,
-                    maxx,
-                ),
-                min(
-                    y + cell_size,
-                    maxy,
-                ),
+        if (
+            "solar zenith" in name
+            or "sun zenith" in name
+        ):
+
+            values = attribute.get(
+                "Values",
+                [],
             )
 
-            if cell.intersects(
-                study_geometry
-            ):
-
-                cells.append(
-                    {
-                        "cell_id": cell_id,
-                        "geometry": cell,
-                    }
+            if values:
+                return float(
+                    values[0]
                 )
 
-                cell_id += 1
+    return np.nan
 
-            x += cell_size
 
-        y += cell_size
+def get_geometry(umm):
+    """Construct scene geometry from UMM metadata."""
 
-    return gpd.GeoDataFrame(
-        cells,
-        crs="EPSG:4326",
+    geometry = (
+        umm[
+            "SpatialExtent"
+        ][
+            "HorizontalSpatialDomain"
+        ][
+            "Geometry"
+        ]
     )
 
+    if "GPolygons" in geometry:
 
-def get_attribute(
-    granule,
-    possible_names,
-    default=np.nan,
-):
-    """
-    Retrieve the first available metadata value from a granule.
-    """
-
-    for name in possible_names:
-
-        try:
-            value = granule[name]
-
-            if value is not None:
-                return value
-
-        except Exception:
-            pass
-
-    return default
-
-
-def granule_to_record(granule):
-    """
-    Convert an earthaccess granule into a table record.
-    """
-
-    geometry = None
-
-    try:
-        geometry = granule.geometry
-    except Exception:
-        pass
-
-    if geometry is None:
-
-        try:
-
-            spatial = granule[
-                "umm"
+        points = (
+            geometry[
+                "GPolygons"
+            ][0][
+                "Boundary"
             ][
-                "SpatialExtent"
+                "Points"
             ]
+        )
 
-            geometry = spatial
+        coordinates = [
+            (
+                point["Longitude"],
+                point["Latitude"],
+            )
+            for point in points
+        ]
 
-        except Exception:
+        if (
+            coordinates[0]
+            != coordinates[-1]
+        ):
+            coordinates.append(
+                coordinates[0]
+            )
 
-            return None
+        return Polygon(
+            coordinates
+        )
 
-    granule_id = get_attribute(
-        granule,
-        [
-            "producer_granule_id",
-            "title",
-            "granule_ur",
-        ],
-        default=str(granule),
-    )
+    if "BoundingRectangles" in geometry:
 
-    cloud_cover = get_attribute(
-        granule,
-        [
-            "cloud_cover",
-            "cloudCover",
-        ],
-    )
+        bounds = (
+            geometry[
+                "BoundingRectangles"
+            ][0]
+        )
 
-    solar_zenith = get_attribute(
-        granule,
-        [
-            "solar_zenith_angle",
-            "solarZenithAngle",
-        ],
-    )
+        return box(
+            bounds[
+                "WestBoundingCoordinate"
+            ],
+            bounds[
+                "SouthBoundingCoordinate"
+            ],
+            bounds[
+                "EastBoundingCoordinate"
+            ],
+            bounds[
+                "NorthBoundingCoordinate"
+            ],
+        )
 
-    return {
-        "granule_id": granule_id,
-        "cloud_cover": cloud_cover,
-        "solar_zenith_angle": solar_zenith,
-        "geometry": geometry,
-        "earthaccess_result": granule,
-    }
+    return None
 
 
 # ============================================================
-# STUDY AREA
+# OUTPUT DIRECTORY
+# ============================================================
+
+OUTPUT_DIR.mkdir(
+    parents=True,
+    exist_ok=True,
+)
+
+
+# ============================================================
+# READ STUDY AREA
 # ============================================================
 
 nubia = gpd.read_file(
@@ -212,19 +194,48 @@ arabia = gpd.read_file(
     "EPSG:4326"
 )
 
-study_geometry = (
-    pd.concat(
-        [
-            nubia.geometry,
-            arabia.geometry,
-        ],
-        ignore_index=True,
-    )
-    .union_all()
+all_geometry = pd.concat(
+    [
+        nubia.geometry,
+        arabia.geometry,
+    ],
+    ignore_index=True,
 )
 
-study_bounds = (
-    study_geometry.bounds
+try:
+
+    study_geometry = gpd.GeoSeries(
+        all_geometry,
+        crs="EPSG:4326",
+    ).union_all()
+
+except AttributeError:
+
+    study_geometry = gpd.GeoSeries(
+        all_geometry,
+        crs="EPSG:4326",
+    ).unary_union
+
+
+study_area = gpd.GeoDataFrame(
+    {
+        "name": [
+            "arabia_nubia"
+        ]
+    },
+    geometry=[
+        study_geometry
+    ],
+    crs="EPSG:4326",
+)
+
+bounding_box = tuple(
+    study_area.total_bounds
+)
+
+print(
+    "Search bounding box:",
+    bounding_box,
 )
 
 
@@ -238,214 +249,322 @@ earthaccess.login(
 
 
 # ============================================================
-# SEARCH EMIT L2B MINERAL PRODUCTS
+# SEARCH EMIT CANDIDATE SCENES
 # ============================================================
 
-results = (
-    earthaccess.search_data(
-        short_name="EMITL2BMIN",
-        version="001",
-        provider="LPCLOUD",
-        bounding_box=study_bounds,
-        temporal=(
-            SEARCH_START,
-            SEARCH_END,
-        ),
+query = (
+    earthaccess.DataGranules()
+    .short_name(
+        "EMITL2BMIN"
     )
+    .version(
+        "001"
+    )
+    .provider(
+        "LPCLOUD"
+    )
+    .bounding_box(
+        *bounding_box
+    )
+    .temporal(
+        SEARCH_START,
+        SEARCH_END,
+    )
+    .cloud_cover(
+        max_cover=MAX_CLOUD_COVER
+    )
+)
+
+number_of_results = (
+    query.hits()
 )
 
 print(
-    "Candidate granules returned:",
-    len(results),
+    f"Found {number_of_results} candidate granules "
+    f"with cloud <= {MAX_CLOUD_COVER}%"
+)
+
+results = query.get(
+    number_of_results
 )
 
 
 # ============================================================
-# BUILD CANDIDATE SCENE TABLE
+# BUILD SCENE TABLE
 # ============================================================
 
-records = []
+rows = []
 
-for granule in results:
+# Keep the original Earthaccess result object associated with
+# each granule so the selected scenes can later be downloaded.
+result_by_granule = {}
 
-    record = granule_to_record(
-        granule
+
+for result in results:
+
+    umm = result["umm"]
+
+    granule = umm.get(
+        "GranuleUR",
+        "unknown",
     )
 
-    if record is not None:
-        records.append(
-            record
-        )
+    geometry = get_geometry(
+        umm
+    )
 
-candidate_scenes = gpd.GeoDataFrame(
-    records,
+    if geometry is None:
+        continue
+
+    rows.append(
+        {
+            "granule": granule,
+            "cloud": get_cloud(
+                umm
+            ),
+            "solar_zenith": (
+                get_solar_zenith(
+                    umm
+                )
+            ),
+            "start_time": (
+                umm
+                .get(
+                    "TemporalExtent",
+                    {},
+                )
+                .get(
+                    "RangeDateTime",
+                    {},
+                )
+                .get(
+                    "BeginningDateTime"
+                )
+            ),
+            "geometry": geometry,
+        }
+    )
+
+    result_by_granule[
+        granule
+    ] = result
+
+
+scenes = gpd.GeoDataFrame(
+    rows,
+    geometry="geometry",
     crs="EPSG:4326",
 )
 
 
-# ============================================================
-# CLOUD SCREENING
-# ============================================================
+# Keep only scenes intersecting the actual study polygons.
+scenes = scenes[
+    scenes.intersects(
+        study_geometry
+    )
+].copy()
 
-candidate_scenes[
-    "cloud_cover"
-] = pd.to_numeric(
-    candidate_scenes[
-        "cloud_cover"
-    ],
-    errors="coerce",
-)
 
-candidate_scenes[
-    "solar_zenith_angle"
-] = pd.to_numeric(
-    candidate_scenes[
-        "solar_zenith_angle"
-    ],
-    errors="coerce",
-)
-
-candidate_scenes = (
-    candidate_scenes[
-        candidate_scenes[
-            "cloud_cover"
-        ]
-        <= MAX_CLOUD_COVER
-    ]
-    .copy()
+print(
+    "Usable scenes intersecting study area:",
+    len(scenes),
 )
 
 print(
-    "Scenes after cloud screening:",
-    len(candidate_scenes),
+    "Solar zenith missing:",
+    scenes[
+        "solar_zenith"
+    ].isna().sum(),
+    "/",
+    len(scenes),
 )
 
 
 # ============================================================
-# BUILD DECISION GRID
+# BUILD 0.10-DEGREE DECISION GRID
 # ============================================================
 
-decision_grid = make_decision_grid(
-    study_geometry,
+xmin, ymin, xmax, ymax = (
+    bounding_box
+)
+
+cells = []
+
+
+for x in np.arange(
+    xmin,
+    xmax,
     GRID_SIZE_DEGREES,
-)
+):
 
+    for y in np.arange(
+        ymin,
+        ymax,
+        GRID_SIZE_DEGREES,
+    ):
 
-# ============================================================
-# CALCULATE SCENE COVERAGE FOR EACH GRID CELL
-# ============================================================
+        cell = box(
+            x,
+            y,
+            min(
+                x
+                + GRID_SIZE_DEGREES,
+                xmax,
+            ),
+            min(
+                y
+                + GRID_SIZE_DEGREES,
+                ymax,
+            ),
+        )
 
-# Project to a metric CRS for area calculations.
-candidate_metric = (
-    candidate_scenes.to_crs(
-        "EPSG:3857"
-    )
-)
-
-grid_metric = (
-    decision_grid.to_crs(
-        "EPSG:3857"
-    )
-)
-
-ranking_rows = []
-
-
-for _, cell in grid_metric.iterrows():
-
-    cell_geometry = (
-        cell.geometry
-    )
-
-    cell_area = (
-        cell_geometry.area
-    )
-
-    for scene_index, scene in candidate_metric.iterrows():
-
-        if not scene.geometry.intersects(
-            cell_geometry
+        if cell.intersects(
+            study_geometry
         ):
-            continue
 
-        intersection = (
-            scene.geometry.intersection(
-                cell_geometry
+            cells.append(
+                {
+                    "cell_id": (
+                        f"{x:.3f}_{y:.3f}"
+                    ),
+                    "geometry": (
+                        cell.intersection(
+                            study_geometry
+                        )
+                    ),
+                }
             )
-        )
-
-        coverage_fraction = (
-            intersection.area
-            / cell_area
-            if cell_area > 0
-            else 0.0
-        )
-
-        if (
-            coverage_fraction
-            < MIN_GRID_COVERAGE
-        ):
-            continue
-
-        ranking_rows.append(
-            {
-                "cell_id": cell[
-                    "cell_id"
-                ],
-                "scene_index": scene_index,
-                "granule_id": scene[
-                    "granule_id"
-                ],
-                "cloud_cover": scene[
-                    "cloud_cover"
-                ],
-                "coverage_fraction": coverage_fraction,
-                "solar_zenith_angle": scene[
-                    "solar_zenith_angle"
-                ],
-            }
-        )
 
 
-ranking_table = pd.DataFrame(
-    ranking_rows
+grid = gpd.GeoDataFrame(
+    cells,
+    geometry="geometry",
+    crs="EPSG:4326",
 )
 
 
-if ranking_table.empty:
+print(
+    "Decision grid cells:",
+    len(grid),
+)
 
-    raise RuntimeError(
-        "No scenes satisfied the grid-cell coverage requirement."
+
+# ============================================================
+# MATCH SCENES TO GRID CELLS
+# ============================================================
+
+# Use a projected CRS for area calculations.
+grid_metric = grid.to_crs(
+    "EPSG:3857"
+)
+
+scenes_metric = scenes.to_crs(
+    "EPSG:3857"
+)
+
+
+pairs = gpd.sjoin(
+    grid_metric,
+    scenes_metric,
+    how="inner",
+    predicate="intersects",
+)
+
+
+scene_geometries = (
+    scenes_metric
+    .geometry
+    .reindex(
+        pairs[
+            "index_right"
+        ]
     )
+    .to_numpy()
+)
+
+
+pairs[
+    "coverage_frac"
+] = [
+    (
+        cell.intersection(
+            scene
+        ).area
+        / cell.area
+    )
+    for cell, scene
+    in zip(
+        pairs.geometry.to_numpy(),
+        scene_geometries,
+    )
+]
+
+
+# Keep scenes that cover at least 50% of the grid cell.
+pairs = pairs[
+    pairs[
+        "coverage_frac"
+    ]
+    >= MIN_GRID_COVERAGE
+].copy()
+
+
+print(
+    "Valid grid-scene pairs after "
+    f"{MIN_GRID_COVERAGE * 100:.0f}% coverage filter:",
+    len(pairs),
+)
 
 
 # ============================================================
 # SELECT PREFERRED SCENE FOR EACH GRID CELL
 # ============================================================
 
-# Ranking order follows the manuscript:
-# 1. lower cloud cover
-# 2. greater coverage
+# Selection order follows the manuscript:
+#
+# 1. lower scene-level cloud cover
+# 2. greater spatial coverage
 # 3. lower solar zenith angle
+#
+# No weighted score is used here.
 
-ranking_table = ranking_table.sort_values(
-    by=[
-        "cell_id",
-        "cloud_cover",
-        "coverage_fraction",
-        "solar_zenith_angle",
+pairs[
+    "cloud"
+] = pd.to_numeric(
+    pairs[
+        "cloud"
     ],
-    ascending=[
-        True,
-        True,
-        False,
-        True,
+    errors="coerce",
+)
+
+pairs[
+    "solar_zenith"
+] = pd.to_numeric(
+    pairs[
+        "solar_zenith"
     ],
+    errors="coerce",
 )
 
 
-best_per_cell = (
-    ranking_table
+# Missing values are placed last during sorting.
+best = (
+    pairs
+    .sort_values(
+        by=[
+            "cell_id",
+            "cloud",
+            "coverage_frac",
+            "solar_zenith",
+        ],
+        ascending=[
+            True,
+            True,
+            False,
+            True,
+        ],
+        na_position="last",
+    )
     .groupby(
         "cell_id",
         as_index=False,
@@ -454,107 +573,207 @@ best_per_cell = (
 )
 
 
-# ============================================================
-# COLLECT UNIQUE SELECTED SCENES
-# ============================================================
-
-selected_scene_indices = (
-    best_per_cell[
-        "scene_index"
-    ]
-    .drop_duplicates()
-    .tolist()
+best_gdf = gpd.GeoDataFrame(
+    best,
+    geometry="geometry",
+    crs="EPSG:3857",
+).to_crs(
+    "EPSG:4326"
 )
 
-selected_scenes = (
-    candidate_scenes.loc[
-        selected_scene_indices
-    ]
-    .copy()
+
+# A scene may be selected for many grid cells.
+# Download each selected granule only once.
+selected_granules = sorted(
+    best_gdf[
+        "granule"
+    ].dropna().unique()
 )
 
 
 # ============================================================
-# SAVE RESULTS
+# SAVE SCENE-SELECTION OUTPUTS
 # ============================================================
 
-OUTPUT_DIR.mkdir(
-    parents=True,
-    exist_ok=True,
-)
-
-
-candidate_output = (
+scenes.to_file(
     OUTPUT_DIR
-    / "candidate_scenes_cloud30.gpkg"
-)
-
-grid_output = (
-    OUTPUT_DIR
-    / "decision_grid.gpkg"
-)
-
-best_cell_output = (
-    OUTPUT_DIR
-    / "best_scene_per_grid_cell.csv"
-)
-
-selected_output = (
-    OUTPUT_DIR
-    / "selected_emit_scenes.csv"
-)
-
-
-candidate_scenes.drop(
-    columns=[
-        "earthaccess_result"
-    ],
-    errors="ignore",
-).to_file(
-    candidate_output,
+    / "candidate_scenes_cloud30.gpkg",
     driver="GPKG",
 )
 
 
-decision_grid.to_file(
-    grid_output,
+best_gdf.to_file(
+    OUTPUT_DIR
+    / "best_scene_per_grid_cell.gpkg",
     driver="GPKG",
 )
 
 
-best_per_cell.to_csv(
-    best_cell_output,
+pd.DataFrame(
+    {
+        "granule": (
+            selected_granules
+        )
+    }
+).to_csv(
+    OUTPUT_DIR
+    / "selected_granules_to_download.csv",
     index=False,
 )
 
 
-selected_scenes[
-    [
-        "granule_id",
-        "cloud_cover",
-        "solar_zenith_angle",
+# ============================================================
+# CHECK REGIONAL COVERAGE
+# ============================================================
+
+covered_ids = set(
+    best_gdf[
+        "cell_id"
     ]
-].to_csv(
-    selected_output,
-    index=False,
+)
+
+all_ids = set(
+    grid[
+        "cell_id"
+    ]
+)
+
+uncovered_ids = (
+    all_ids
+    - covered_ids
+)
+
+
+uncovered = grid[
+    grid[
+        "cell_id"
+    ].isin(
+        uncovered_ids
+    )
+]
+
+
+uncovered.to_file(
+    OUTPUT_DIR
+    / "uncovered_grid_cells.gpkg",
+    driver="GPKG",
 )
 
 
 print(
-    "\nScene selection complete."
+    "\nCovered grid cells:",
+    len(covered_ids),
+    "/",
+    len(grid),
 )
 
 print(
-    "Candidate scenes:",
-    len(candidate_scenes),
+    "Uncovered grid cells:",
+    len(uncovered_ids),
 )
 
 print(
     "Selected unique scenes:",
-    len(selected_scenes),
+    len(selected_granules),
 )
 
+
+# ============================================================
+# PLOT SELECTION MAP
+# ============================================================
+
+ax = best_gdf.plot(
+    column="cloud",
+    legend=True,
+    figsize=(
+        10,
+        10,
+    ),
+    edgecolor="none",
+)
+
+
+study_area.boundary.plot(
+    ax=ax,
+    linewidth=1.5,
+)
+
+
+scenes.boundary.plot(
+    ax=ax,
+    linewidth=0.25,
+    alpha=0.25,
+)
+
+
+plt.title(
+    "EMIT Scene Preselection"
+)
+
+plt.xlabel(
+    "Longitude"
+)
+
+plt.ylabel(
+    "Latitude"
+)
+
+plt.grid(
+    True
+)
+
+plt.show()
+
+
+# ============================================================
+# OPTIONAL DOWNLOAD OF SELECTED SCENES
+# ============================================================
+
+if DOWNLOAD_SELECTED:
+
+    selected_results = [
+        result_by_granule[
+            granule
+        ]
+        for granule
+        in selected_granules
+        if granule
+        in result_by_granule
+    ]
+
+
+    download_directory = (
+        OUTPUT_DIR
+        / "selected_downloads"
+    )
+
+
+    download_directory.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+
+    downloaded_files = (
+        earthaccess.download(
+            selected_results,
+            local_path=str(
+                download_directory
+            ),
+        )
+    )
+
+
+    print(
+        f"Downloaded {len(downloaded_files)} files."
+    )
+
+    print(
+        "Download folder:",
+        download_directory,
+    )
+
+
 print(
-    "Selected-scene list:",
-    selected_output,
+    "\nEMIT scene selection complete."
 )
