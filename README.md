@@ -16,9 +16,9 @@ The main computational components included in this repository are:
 
 - processing of EMIT Level-2B mineral products;
 - generation of 13-band spectral-mineral abundance datasets;
-- construction of a regional EMIT mineral mosaic;
+- construction of a quality-ranked regional EMIT mineral mosaic;
 - extraction of mineral-abundance statistics from geological units;
-- spectral-mineralogical comparison of proposed conjugate units using Bray-Curtis and Jaccard similarity measures.
+- spectral-mineralogical comparison of proposed conjugate units using BCcomp, BCfrac, and Jaccard similarity measures.
 
 ## EMIT Workflow
 
